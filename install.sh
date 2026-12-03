@@ -59,6 +59,8 @@ if [ "$WIRE_STATUSLINE" = "1" ]; then
     cp "$SETTINGS" "$SETTINGS.bak-pre-ccenv"
     printf 'Backup: %s.bak-pre-ccenv\n' "$SETTINGS"
   fi
+  TMP_FILE=""
+  trap 'rm -f "${TMP_FILE:-}"' EXIT
   TMP_FILE="$(mktemp "$SETTINGS.tmp.XXXXXX")"
   jq --arg cmd "$BIN_DIR/claude-statusline.sh" \
     '.statusLine = {"type": "command", "command": $cmd, "padding": 0}' \

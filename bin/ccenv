@@ -161,16 +161,16 @@ read_first_token() {
 read_env_claude_account() {
   local file="$1"
   local raw
-  raw="$(tr -d '\r' < "$file" 2>/dev/null | awk '
+  raw="$(tr -d '\r' < "$file" 2>/dev/null | awk -v sq="'" '
     /^[[:space:]]*(export[[:space:]]+)?CLAUDE_ACCOUNT=/ {
       sub(/^[[:space:]]*(export[[:space:]]+)?CLAUDE_ACCOUNT=/, "")
       sub(/^[[:space:]]+/, "")
       if (substr($0, 1, 1) == "\"") {
         sub(/^"/, "")
         sub(/".*$/, "")
-      } else if (substr($0, 1, 1) == "\x27") {
-        sub(/^\x27/, "")
-        sub(/\x27.*$/, "")
+      } else if (substr($0, 1, 1) == sq) {
+        sub("^" sq, "")
+        sub(sq ".*$", "")
       } else {
         sub(/[[:space:]]*#.*$/, "")
         sub(/[[:space:]]+$/, "")
@@ -305,7 +305,7 @@ read_profile_meta() {
 }
 
 format_table() {
-  awk -F'\x1f' '
+  awk -F $'\x1f' '
     {
       nrows++
       for (i = 1; i <= NF; i++) {

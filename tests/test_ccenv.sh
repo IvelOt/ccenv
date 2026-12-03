@@ -21,11 +21,33 @@ assert_eq() {
 
 assert_contains() {
   local desc="$1" needle="$2" haystack="$3"
-  if printf '%s' "$haystack" | grep -Fq -- "$needle"; then
+  if grep -Fq -- "$needle" <<<"$haystack"; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
     printf 'FAIL [%s]: expected substring %q in:\n%s\n' "$desc" "$needle" "$haystack" >&2
+  fi
+}
+
+assert_true() {
+  local desc="$1"
+  shift
+  if "$@"; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [%s]: condition was false\n' "$desc" >&2
+  fi
+}
+
+assert_false() {
+  local desc="$1"
+  shift
+  if ! "$@"; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [%s]: condition was true unexpectedly\n' "$desc" >&2
   fi
 }
 
@@ -121,10 +143,14 @@ printf 'work\r\n' > "$TMPD/proj/.claude-account"
 auto_local="$(cd "$TMPD/proj" && "$CCENV" auto --dry-run)"
 assert_contains "local CRLF overrides global" "CCENV_PROFILE=work" "$auto_local"
 
-mkdir -p "$TMPD/envproj"
+mkdir -p "$TMPD/envproj" "$TMPD/envproj_sq"
 printf 'export CLAUDE_ACCOUNT="personal" # comment\r\n' > "$TMPD/envproj/.env"
 auto_env="$(cd "$TMPD/envproj" && "$CCENV" auto --dry-run)"
 assert_contains ".env export+quoted+comment" "CCENV_PROFILE=personal" "$auto_env"
+
+printf "CLAUDE_ACCOUNT='work'\r\n" > "$TMPD/envproj_sq/.env"
+auto_env_sq="$(cd "$TMPD/envproj_sq" && "$CCENV" auto --dry-run)"
+assert_contains ".env single-quoted" "CCENV_PROFILE=work" "$auto_env_sq"
 
 (cd "$TMPD/proj" && "$CCENV" local --unset >/dev/null)
 "$CCENV" global --unset >/dev/null
@@ -139,11 +165,11 @@ assert_contains "lang show pt" "pt (" "$(CCENV_LANG="" "$CCENV" lang show)"
 # 11. install.sh & uninstall.sh roundtrip
 INST_BIN="$TMPD/instbin"
 "$ROOT_DIR/install.sh" --bin-dir "$INST_BIN" --statusline >/dev/null
-assert_eq "installed ccenv executable" "0" "$([ -x "$INST_BIN/ccenv" ]; echo $?)"
-assert_eq "installed statusline executable" "0" "$([ -x "$INST_BIN/claude-statusline.sh" ]; echo $?)"
+assert_true "installed ccenv executable" test -x "$INST_BIN/ccenv"
+assert_true "installed statusline executable" test -x "$INST_BIN/claude-statusline.sh"
 assert_contains "settings.json wired" "$INST_BIN/claude-statusline.sh" "$(cat "$FAKE_HOME/.claude/settings.json")"
 "$ROOT_DIR/uninstall.sh" --bin-dir "$INST_BIN" >/dev/null
-assert_eq "uninstalled ccenv removed" "1" "$([ -e "$INST_BIN/ccenv" ]; echo $?)"
+assert_false "uninstalled ccenv removed" test -e "$INST_BIN/ccenv"
 
 printf 'Tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
