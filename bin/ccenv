@@ -1,0 +1,1000 @@
+#!/usr/bin/env bash
+# ccenv - Multi-account Claude Code launcher & manager using native CLAUDE_CONFIG_DIR.
+set -euo pipefail
+
+CCENV_VERSION="0.1.0"
+CCENV_HOME="${CCENV_HOME:-$HOME/.claude-accounts}"
+CCENV_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ccenv"
+CCENV_LANG_FILE="$CCENV_CONFIG_DIR/lang"
+CCENV_GLOBAL_FILE="$CCENV_CONFIG_DIR/default"
+CLAUDE_BIN="${CLAUDE_BIN:-claude}"
+
+SHED_VARS=(
+  CLAUDE_CODE_USE_BEDROCK
+  CLAUDE_CODE_USE_VERTEX
+  CLAUDE_CODE_USE_FOUNDRY
+  CLAUDE_CODE_USE_ANTHROPIC_AWS
+  CLAUDE_CODE_USE_MANTLE
+  ANTHROPIC_AUTH_TOKEN
+  ANTHROPIC_API_KEY
+  CLAUDE_CODE_OAUTH_TOKEN
+  ANTHROPIC_PROFILE
+  ANTHROPIC_FEDERATION_RULE_ID
+)
+
+RESERVED_PROFILES=(
+  ls list status login logout use auto env path local global lang help version rm remove
+)
+
+resolve_lang_with_source() {
+  local v="${CCENV_LANG:-}"
+  if [ "$v" = "pt" ] || [ "$v" = "en" ]; then
+    printf '%s\x1fCCENV_LANG\n' "$v"
+    return 0
+  fi
+  if [ -r "$CCENV_LANG_FILE" ]; then
+    v="$(tr -d '[:space:]\r' < "$CCENV_LANG_FILE" 2>/dev/null || true)"
+    if [ "$v" = "pt" ] || [ "$v" = "en" ]; then
+      printf '%s\x1f%s\n' "$v" "$CCENV_LANG_FILE"
+      return 0
+    fi
+  fi
+  local sys_lang="${LC_ALL:-${LANG:-}}"
+  case "$sys_lang" in
+    pt*) printf 'pt\x1fsystem (%s)\n' "$sys_lang" ;;
+    *) printf 'en\x1fsystem (%s)\n' "${sys_lang:-default}" ;;
+  esac
+}
+
+resolve_lang() {
+  local lang _src
+  IFS=$'\x1f' read -r lang _src <<<"$(resolve_lang_with_source)"
+  printf '%s\n' "$lang"
+}
+
+die() {
+  local lang
+  lang="$(resolve_lang)"
+  if [ "$lang" = "pt" ]; then
+    printf 'ccenv: erro: %s\n' "$*" >&2
+  else
+    printf 'ccenv: error: %s\n' "$*" >&2
+  fi
+  exit 1
+}
+
+msg() {
+  local pt_text="$1" en_text="$2"
+  if [ "$(resolve_lang)" = "pt" ]; then
+    printf '%s\n' "$pt_text"
+  else
+    printf '%s\n' "$en_text"
+  fi
+}
+
+require_cmd() {
+  local cmd="$1"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    if [ "$(resolve_lang)" = "pt" ]; then
+      die "dependencia obrigatoria nao encontrada: '$cmd'"
+    else
+      die "required dependency not found: '$cmd'"
+    fi
+  fi
+}
+
+validate_profile() {
+  local p="$1"
+  if [[ ! "$p" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+    if [ "$(resolve_lang)" = "pt" ]; then
+      die "nome de perfil invalido: '$p' (use apenas letras, numeros, '.', '_' ou '-')"
+    else
+      die "invalid profile name: '$p' (use only letters, digits, '.', '_' or '-')"
+    fi
+  fi
+  local r
+  for r in "${RESERVED_PROFILES[@]}"; do
+    if [ "$p" = "$r" ]; then
+      if [ "$(resolve_lang)" = "pt" ]; then
+        die "nome de perfil reservado: '$p'"
+      else
+        die "reserved profile name: '$p'"
+      fi
+    fi
+  done
+}
+
+profile_dir() {
+  local p="$1"
+  if [ "$p" = "default" ]; then
+    printf ''
+  else
+    printf '%s/%s' "$CCENV_HOME" "$p"
+  fi
+}
+
+require_profile_exists() {
+  local p="$1"
+  validate_profile "$p"
+  [ "$p" = "default" ] && return 0
+  local dir
+  dir="$(profile_dir "$p")"
+  if [ ! -d "$dir" ]; then
+    if [ "$(resolve_lang)" = "pt" ]; then
+      die "perfil '$p' nao inicializado em $CCENV_HOME — rode: ccenv login $p"
+    else
+      die "profile '$p' is not initialized in $CCENV_HOME — run: ccenv login $p"
+    fi
+  fi
+}
+
+ensure_profile_dir() {
+  local p="$1"
+  [ "$p" = "default" ] && return 0
+  local dir
+  dir="$(profile_dir "$p")"
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  if [ -f "$HOME/.claude/settings.json" ] && [ ! -e "$dir/settings.json" ]; then
+    ln -s "$HOME/.claude/settings.json" "$dir/settings.json"
+  fi
+  if [ -d "$HOME/.claude/skills" ] && [ ! -e "$dir/skills" ]; then
+    ln -s "$HOME/.claude/skills" "$dir/skills"
+  fi
+  if [ -f "$HOME/.claude/CLAUDE.md" ] && [ ! -e "$dir/CLAUDE.md" ]; then
+    ln -s "$HOME/.claude/CLAUDE.md" "$dir/CLAUDE.md"
+  fi
+}
+
+shed_credentials() {
+  local v
+  for v in "${SHED_VARS[@]}"; do
+    unset "$v" 2>/dev/null || true
+  done
+}
+
+read_first_token() {
+  local file="$1"
+  tr -d '\r' < "$file" 2>/dev/null | awk 'NF && $1 !~ /^#/ {print $1; exit}' || true
+}
+
+read_env_claude_account() {
+  local file="$1"
+  local raw
+  raw="$(tr -d '\r' < "$file" 2>/dev/null | awk '
+    /^[[:space:]]*(export[[:space:]]+)?CLAUDE_ACCOUNT=/ {
+      sub(/^[[:space:]]*(export[[:space:]]+)?CLAUDE_ACCOUNT=/, "")
+      sub(/^[[:space:]]+/, "")
+      if (substr($0, 1, 1) == "\"") {
+        sub(/^"/, "")
+        sub(/".*$/, "")
+      } else if (substr($0, 1, 1) == "\x27") {
+        sub(/^\x27/, "")
+        sub(/\x27.*$/, "")
+      } else {
+        sub(/[[:space:]]*#.*$/, "")
+        sub(/[[:space:]]+$/, "")
+      }
+      print
+      exit
+    }
+  ' || true)"
+  printf '%s' "$raw"
+}
+
+find_local_file() {
+  local cur="$PWD"
+  while true; do
+    if [ -f "$cur/.claude-account" ]; then
+      printf '%s\n' "$cur/.claude-account"
+      return 0
+    fi
+    [ "$cur" = "/" ] && break
+    cur="$(dirname "$cur")"
+  done
+  return 1
+}
+
+read_global_profile() {
+  if [ -r "$CCENV_GLOBAL_FILE" ]; then
+    local val
+    val="$(read_first_token "$CCENV_GLOBAL_FILE")"
+    if [ -n "$val" ]; then
+      printf '%s\n' "$val"
+      return 0
+    fi
+  fi
+  printf 'default\n'
+}
+
+detect_project_profile() {
+  if [ -n "${CLAUDE_ACCOUNT:-}" ]; then
+    printf '%s\n' "$CLAUDE_ACCOUNT"
+    return 0
+  fi
+
+  local local_file
+  if local_file="$(find_local_file)"; then
+    local val
+    val="$(read_first_token "$local_file")"
+    if [ -n "$val" ]; then
+      printf '%s\n' "$val"
+      return 0
+    fi
+  fi
+
+  if [ -f "$PWD/.env" ]; then
+    local env_val
+    env_val="$(read_env_claude_account "$PWD/.env")"
+    if [ -n "$env_val" ]; then
+      printf '%s\n' "$env_val"
+      return 0
+    fi
+  fi
+
+  read_global_profile
+}
+
+resolve_active_profile() {
+  if [ -n "${CCENV_PROFILE:-}" ]; then
+    printf '%s\n' "$CCENV_PROFILE"
+    return 0
+  fi
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    case "$CLAUDE_CONFIG_DIR" in
+      "$CCENV_HOME"/*)
+        basename "$CLAUDE_CONFIG_DIR"
+        return 0
+        ;;
+    esac
+  fi
+  detect_project_profile
+}
+
+read_profile_meta() {
+  local p="$1" live="$2" active="$3"
+  local dir cfg_json cred_file email="-" org="-" logged="no" mark=" "
+
+  [ "$p" = "$active" ] && mark="*"
+
+  if [ "$p" = "default" ]; then
+    cfg_json="$HOME/.claude.json"
+    cred_file="$HOME/.claude/.credentials.json"
+    dir="(unset -> ~/.claude)"
+  else
+    dir="$(profile_dir "$p")"
+    cfg_json="$dir/.claude.json"
+    cred_file="$dir/.credentials.json"
+  fi
+
+  if [ "$live" = "1" ]; then
+    local status_json
+    if [ "$p" = "default" ]; then
+      status_json="$(env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="${USER:-}" LOGNAME="${LOGNAME:-}" "$CLAUDE_BIN" auth status 2>/dev/null || true)"
+    else
+      status_json="$(env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" USER="${USER:-}" LOGNAME="${LOGNAME:-}" CLAUDE_CONFIG_DIR="$dir" "$CLAUDE_BIN" auth status 2>/dev/null || true)"
+    fi
+    if [ -n "$status_json" ]; then
+      local parsed p_email p_org p_logged
+      parsed="$(printf '%s' "$status_json" | jq -r '[(.email // "-"), (.orgName // "-"), (if .loggedIn then "yes" else "no" end)] | join("\u001f")' 2>/dev/null || true)"
+      if [ -n "$parsed" ]; then
+        IFS=$'\x1f' read -r p_email p_org p_logged <<<"$parsed"
+        email="${p_email:-"-"}"
+        org="${p_org:-"-"}"
+        logged="${p_logged:-no}"
+      fi
+    fi
+  else
+    if [ -r "$cfg_json" ]; then
+      local parsed p_email p_org
+      parsed="$(jq -r '[(.oauthAccount.emailAddress // "-"), (.oauthAccount.organizationName // "-")] | join("\u001f")' "$cfg_json" 2>/dev/null || true)"
+      if [ -n "$parsed" ]; then
+        IFS=$'\x1f' read -r p_email p_org <<<"$parsed"
+        email="${p_email:-"-"}"
+        org="${p_org:-"-"}"
+      fi
+    fi
+    if [ -s "$cred_file" ] && [ "$email" != "-" ]; then
+      logged="yes"
+    elif [ "$email" != "-" ]; then
+      logged="cached"
+    fi
+  fi
+
+  printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "$mark" "$p" "$email" "$org" "$logged" "$dir"
+}
+
+format_table() {
+  awk -F'\x1f' '
+    {
+      nrows++
+      for (i = 1; i <= NF; i++) {
+        cells[nrows, i] = $i
+        if (length($i) > width[i]) width[i] = length($i)
+      }
+      if (NF > ncols) ncols = NF
+    }
+    END {
+      for (r = 1; r <= nrows; r++) {
+        line = ""
+        for (i = 1; i <= ncols; i++) {
+          val = cells[r, i]
+          if (i < ncols) {
+            pad = width[i] - length(val) + 2
+            line = line val sprintf("%*s", pad, "")
+          } else {
+            line = line val
+          }
+        }
+        print line
+      }
+    }
+  '
+}
+
+help_main() {
+  if [ "$(resolve_lang)" = "pt" ]; then
+    cat <<'EOF'
+ccenv - Gerenciador de multiplas contas do Claude Code
+
+Uso: ccenv <comando> [opcoes]
+
+Contas:
+  ls [--live]           Lista perfis (* marca o ativo, estilo pyenv)
+  login <perfil>        Cria/configura o perfil e abre o login OAuth
+  logout <perfil>       Encerra a sessao do perfil
+
+Execucao:
+  use <perfil> [...]    Abre o Claude Code no perfil escolhido (atalho: ccenv <perfil>)
+  auto [...]            Usa CLAUDE_ACCOUNT, .claude-account, .env ou padrao global
+  env <perfil>          Imprime exports para eval "$(ccenv env <perfil>)"
+  path <perfil>         Imprime o diretorio de config do perfil (ou 'ordinary')
+
+Preferencias:
+  local [perfil]        Define ou mostra .claude-account na pasta atual
+  global [perfil]       Define ou mostra o perfil padrao global
+  lang [pt|en]          Abre o mini-menu de idioma ou troca direto
+  version               Mostra a versao do ccenv
+
+Use "ccenv <comando> --help" para ajuda de um comando especifico.
+Perfis extras: ~/.claude-accounts/<perfil> | Padrao ('default'): ~/.claude
+EOF
+  else
+    cat <<'EOF'
+ccenv - Multi-account manager for Claude Code
+
+Usage: ccenv <command> [options]
+
+Accounts:
+  ls [--live]           List profiles (* marks active, pyenv-style)
+  login <profile>       Create/configure a profile and start OAuth login
+  logout <profile>      Log out of a profile
+
+Execution:
+  use <profile> [...]   Launch Claude Code with the given profile (shorthand: ccenv <profile>)
+  auto [...]            Resolve via CLAUDE_ACCOUNT, .claude-account, .env, or global default
+  env <profile>         Print shell exports for eval "$(ccenv env <profile>)"
+  path <profile>        Print the profile config path (or 'ordinary' for default)
+
+Preferences:
+  local [profile]       Set or show .claude-account in the current directory
+  global [profile]      Set or show the global default profile
+  lang [pt|en]          Open the interactive language menu or switch directly
+  version               Show ccenv version
+
+Run "ccenv <command> --help" for help on a specific command.
+Extra profiles: ~/.claude-accounts/<profile> | Default ('default'): ~/.claude
+EOF
+  fi
+}
+
+help_cmd() {
+  local cmd="$1" lang
+  lang="$(resolve_lang)"
+  case "$cmd" in
+    ls)
+      if [ "$lang" = "pt" ]; then
+        cat <<'EOF'
+Uso: ccenv ls [--live]
+
+Lista a conta 'default' (~/.claude) e os perfis em ~/.claude-accounts/.
+O marcador '*' indica o perfil ativo para o diretorio/ambiente atual.
+
+Opcoes:
+  --live    Consulta "claude auth status" em cada perfil (mais lento, confirma sessao)
+EOF
+      else
+        cat <<'EOF'
+Usage: ccenv ls [--live]
+
+List the 'default' account (~/.claude) and profiles under ~/.claude-accounts/.
+The '*' marker shows the active profile for the current directory/environment.
+
+Options:
+  --live    Query "claude auth status" per profile (slower, verifies live session)
+EOF
+      fi
+      ;;
+    login)
+      if [ "$lang" = "pt" ]; then
+        cat <<'EOF'
+Uso: ccenv login <perfil>
+
+Cria ~/.claude-accounts/<perfil> (se nao for 'default'), cria symlinks para
+settings.json, skills e CLAUDE.md, e executa "claude auth login" isolado.
+EOF
+      else
+        cat <<'EOF'
+Usage: ccenv login <profile>
+
+Create ~/.claude-accounts/<profile> (unless 'default'), symlink shared
+settings.json, skills, and CLAUDE.md, and run an isolated "claude auth login".
+EOF
+      fi
+      ;;
+    logout)
+      if [ "$lang" = "pt" ]; then
+        cat <<'EOF'
+Uso: ccenv logout <perfil>
+
+Executa "claude auth logout" dentro do perfil especificado.
+EOF
+      else
+        cat <<'EOF'
+Usage: ccenv logout <profile>
+
+Run "claude auth logout" inside the specified profile.
+EOF
+      fi
+      ;;
+    use)
+      if [ "$lang" = "pt" ]; then
+        cat <<'EOF'
+Uso: ccenv use <perfil> [--dry-run] [--] [args do claude...]
+     ccenv <perfil> [args do claude...]
+
+Remove variaveis concorrentes (ANTHROPIC_API_KEY, tokens), ajusta
+CLAUDE_CONFIG_DIR e abre o Claude Code no perfil informado.
+EOF
+      else
+        cat <<'EOF'
+Usage: ccenv use <profile> [--dry-run] [--] [claude args...]
+     ccenv <profile> [claude args...]
+
+Unset competing credentials (ANTHROPIC_API_KEY, tokens), set
+CLAUDE_CONFIG_DIR, and launch Claude Code on the selected profile.
+EOF
+      fi
+      ;;
+    auto)
+      if [ "$lang" = "pt" ]; then
+        cat <<'EOF'
+Uso: ccenv auto [--dry-run] [--] [args do claude...]
+
+Ordem de resolucao do perfil:
+  1. Variavel de ambiente CLAUDE_ACCOUNT
+  2. Arquivo .claude-account (subindo diretorios, estilo pyenv local)
+  3. CLAUDE_ACCOUNT= no arquivo ./.env
+  4. Padrao global (~/.config/ccenv/default, via ccenv global)
+  5. 'default'
+EOF
+      else
+        cat <<'EOF'
+Usage: ccenv auto [--dry-run] [--] [claude args...]
+
+Profile resolution order:
+  1. CLAUDE_ACCOUNT environment variable
+  2. Nearest .claude-account file walking up directories (pyenv local style)
+  3. CLAUDE_ACCOUNT= in ./.env
+  4. Global default (~/.config/ccenv/default, via ccenv global)
+  5. 'default'
+EOF
+      fi
+      ;;
+    env)
+      if [ "$lang" = "pt" ]; then
+        cat <<'EOF'
+Uso: eval "$(ccenv env <perfil>)"
+
+Imprime comandos unset/export para ativar o perfil no shell atual.
+EOF
+      else
+        cat <<'EOF'
+Usage: eval "$(ccenv env <profile>)"
+
+Print shell unset/export statements to activate the profile in the current shell.
+EOF
+      fi
+      ;;
+    path)
+      if [ "$lang" = "pt" ]; then
+        cat <<'EOF'
+Uso: ccenv path <perfil>
+
+Imprime 'ordinary' para 'default' ou o caminho absoluto do diretorio
+CLAUDE_CONFIG_DIR do perfil informado.
+EOF
+      else
+        cat <<'EOF'
+Usage: ccenv path <profile>
+
+Print 'ordinary' for 'default' or the absolute CLAUDE_CONFIG_DIR path
+for the given profile.
+EOF
+      fi
+      ;;
+    local)
+      if [ "$lang" = "pt" ]; then
+        cat <<'EOF'
+Uso: ccenv local                  Mostra o perfil local (.claude-account)
+     ccenv local <perfil>         Grava .claude-account no diretorio atual
+     ccenv local --unset          Remove .claude-account do diretorio atual
+EOF
+      else
+        cat <<'EOF'
+Usage: ccenv local                  Show the local profile (.claude-account)
+     ccenv local <profile>        Write .claude-account in the current directory
+     ccenv local --unset          Remove .claude-account from the current directory
+EOF
+      fi
+      ;;
+    global)
+      if [ "$lang" = "pt" ]; then
+        cat <<'EOF'
+Uso: ccenv global                 Mostra o perfil padrao global
+     ccenv global <perfil>        Define o perfil padrao global
+     ccenv global --unset         Volta o padrao global para 'default'
+EOF
+      else
+        cat <<'EOF'
+Usage: ccenv global                 Show the global default profile
+     ccenv global <profile>       Set the global default profile
+     ccenv global --unset         Reset the global default back to 'default'
+EOF
+      fi
+      ;;
+    lang)
+      if [ "$lang" = "pt" ]; then
+        cat <<'EOF'
+Uso: ccenv lang                   Abre o mini-menu interativo de idioma
+     ccenv lang pt|en             Define o idioma diretamente (salva em ~/.config/ccenv/lang)
+     ccenv lang show              Mostra o idioma ativo e a origem (CCENV_LANG, arquivo ou sistema)
+EOF
+      else
+        cat <<'EOF'
+Usage: ccenv lang                   Open the interactive language menu
+     ccenv lang pt|en             Set language directly (saved in ~/.config/ccenv/lang)
+     ccenv lang show              Show the active language and source (CCENV_LANG, file, or system)
+EOF
+      fi
+      ;;
+  esac
+}
+
+cmd_ls() {
+  require_cmd jq
+  local live=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) help_cmd ls; return 0 ;;
+      --live) live=1 ;;
+      *)
+        if [ "$(resolve_lang)" = "pt" ]; then
+          die "opcao desconhecida em ls: $1"
+        else
+          die "unknown option for ls: $1"
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  local active rows
+  active="$(resolve_active_profile)"
+  rows="$(read_profile_meta "default" "$live" "$active")"$'\n'
+  if [ -d "$CCENV_HOME" ]; then
+    local d name
+    for d in "$CCENV_HOME"/*; do
+      [ -d "$d" ] || continue
+      name="$(basename "$d")"
+      rows+="$(read_profile_meta "$name" "$live" "$active")"$'\n'
+    done
+  fi
+
+  {
+    if [ "$(resolve_lang)" = "pt" ]; then
+      printf ' \x1fPERFIL\x1fEMAIL\x1fORG\x1fLOGIN\x1fCONFIG_DIR\n'
+    else
+      printf ' \x1fPROFILE\x1fEMAIL\x1fORG\x1fLOGIN\x1fCONFIG_DIR\n'
+    fi
+    printf '%s' "$rows"
+  } | format_table
+}
+
+cmd_login() {
+  if [ $# -ge 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+    help_cmd login; return 0
+  fi
+  [ $# -ge 1 ] || die "$(msg 'uso: ccenv login <perfil>' 'usage: ccenv login <profile>')"
+  local p="$1"
+  validate_profile "$p"
+  ensure_profile_dir "$p"
+  shed_credentials
+  if [ "$p" = "default" ]; then
+    unset CLAUDE_CONFIG_DIR
+  else
+    export CLAUDE_CONFIG_DIR
+    CLAUDE_CONFIG_DIR="$(profile_dir "$p")"
+  fi
+  export CCENV_PROFILE="$p"
+  exec "$CLAUDE_BIN" auth login
+}
+
+cmd_logout() {
+  if [ $# -ge 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+    help_cmd logout; return 0
+  fi
+  [ $# -ge 1 ] || die "$(msg 'uso: ccenv logout <perfil>' 'usage: ccenv logout <profile>')"
+  local p="$1"
+  require_profile_exists "$p"
+  shed_credentials
+  if [ "$p" = "default" ]; then
+    unset CLAUDE_CONFIG_DIR
+  else
+    export CLAUDE_CONFIG_DIR
+    CLAUDE_CONFIG_DIR="$(profile_dir "$p")"
+  fi
+  export CCENV_PROFILE="$p"
+  exec "$CLAUDE_BIN" auth logout
+}
+
+cmd_env() {
+  if [ $# -ge 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+    help_cmd env; return 0
+  fi
+  [ $# -ge 1 ] || die "$(msg 'uso: ccenv env <perfil>' 'usage: ccenv env <profile>')"
+  local p="$1"
+  require_profile_exists "$p"
+  local v
+  for v in "${SHED_VARS[@]}"; do
+    printf 'unset %s\n' "$v"
+  done
+  if [ "$p" = "default" ]; then
+    printf 'unset CLAUDE_CONFIG_DIR\n'
+  else
+    printf 'export CLAUDE_CONFIG_DIR=%q\n' "$(profile_dir "$p")"
+  fi
+  printf 'export CCENV_PROFILE=%q\n' "$p"
+}
+
+cmd_path() {
+  if [ $# -ge 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+    help_cmd path; return 0
+  fi
+  [ $# -ge 1 ] || die "$(msg 'uso: ccenv path <perfil>' 'usage: ccenv path <profile>')"
+  local p="$1"
+  require_profile_exists "$p"
+  if [ "$p" = "default" ]; then
+    printf 'ordinary\n'
+  else
+    printf '%s\n' "$(profile_dir "$p")"
+  fi
+}
+
+run_with_profile() {
+  local p="$1" dry_run="$2"
+  shift 2
+  require_profile_exists "$p"
+
+  shed_credentials
+  if [ "$p" = "default" ]; then
+    unset CLAUDE_CONFIG_DIR
+  else
+    export CLAUDE_CONFIG_DIR
+    CLAUDE_CONFIG_DIR="$(profile_dir "$p")"
+  fi
+  export CCENV_PROFILE="$p"
+
+  if [ "$dry_run" = "1" ]; then
+    printf 'CCENV_PROFILE=%s\n' "$CCENV_PROFILE"
+    printf 'CLAUDE_CONFIG_DIR=%s\n' "${CLAUDE_CONFIG_DIR:-<unset>}"
+    printf 'CMD=%s' "$CLAUDE_BIN"
+    if [ $# -gt 0 ]; then
+      printf ' %q' "$@"
+    fi
+    printf '\n'
+    return 0
+  fi
+
+  exec "$CLAUDE_BIN" "$@"
+}
+
+cmd_use() {
+  if [ $# -ge 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+    help_cmd use; return 0
+  fi
+  [ $# -ge 1 ] || die "$(msg 'uso: ccenv use <perfil> [--dry-run] [--] [args...]' 'usage: ccenv use <profile> [--dry-run] [--] [args...]')"
+  local p="$1"
+  shift
+  local dry_run=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry_run=1; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  run_with_profile "$p" "$dry_run" "$@"
+}
+
+cmd_auto() {
+  local dry_run=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) help_cmd auto; return 0 ;;
+      --dry-run) dry_run=1; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  local p
+  p="$(detect_project_profile)"
+  run_with_profile "$p" "$dry_run" "$@"
+}
+
+cmd_local() {
+  if [ $# -eq 0 ]; then
+    local f
+    if f="$(find_local_file)"; then
+      local val
+      val="$(read_first_token "$f")"
+      printf '%s (%s)\n' "${val:-default}" "$f"
+    else
+      msg "nenhum .claude-account definido neste diretorio" "no .claude-account set in this directory"
+    fi
+    return 0
+  fi
+
+  case "$1" in
+    -h|--help) help_cmd local; return 0 ;;
+    --unset)
+      if [ -f "$PWD/.claude-account" ]; then
+        rm -f "$PWD/.claude-account"
+        msg "removido: $PWD/.claude-account" "removed: $PWD/.claude-account"
+      else
+        msg "nenhum .claude-account no diretorio atual" "no .claude-account in current directory"
+      fi
+      return 0
+      ;;
+    -*)
+      die "$(msg "opcao desconhecida em local: $1" "unknown option for local: $1")"
+      ;;
+    *)
+      local p="$1"
+      require_profile_exists "$p"
+      printf '%s\n' "$p" > "$PWD/.claude-account"
+      msg "perfil local definido para '$p' em $PWD/.claude-account" "local profile set to '$p' in $PWD/.claude-account"
+      ;;
+  esac
+}
+
+cmd_global() {
+  if [ $# -eq 0 ]; then
+    read_global_profile
+    return 0
+  fi
+
+  case "$1" in
+    -h|--help) help_cmd global; return 0 ;;
+    --unset)
+      rm -f "$CCENV_GLOBAL_FILE"
+      msg "padrao global restaurado para 'default'" "global default reset to 'default'"
+      return 0
+      ;;
+    -*)
+      die "$(msg "opcao desconhecida em global: $1" "unknown option for global: $1")"
+      ;;
+    *)
+      local p="$1"
+      require_profile_exists "$p"
+      mkdir -p "$CCENV_CONFIG_DIR"
+      printf '%s\n' "$p" > "$CCENV_GLOBAL_FILE"
+      msg "padrao global definido para '$p' ($CCENV_GLOBAL_FILE)" "global default set to '$p' ($CCENV_GLOBAL_FILE)"
+      ;;
+  esac
+}
+
+set_lang() {
+  local target="$1"
+  mkdir -p "$CCENV_CONFIG_DIR"
+  printf '%s\n' "$target" > "$CCENV_LANG_FILE"
+  if [ "$target" = "pt" ]; then
+    printf 'Idioma definido para Portugues (pt) em %s\n' "$CCENV_LANG_FILE"
+  else
+    printf 'Language set to English (en) in %s\n' "$CCENV_LANG_FILE"
+  fi
+}
+
+render_lang_menu() {
+  local cur_lang="$1" selected="$2"
+  local opt1_tag="" opt2_tag="" hi="" rst=""
+  if [ "$cur_lang" = "pt" ]; then
+    opt1_tag=" [ativo]"
+  else
+    opt2_tag=" [active]"
+  fi
+  if [ -z "${NO_COLOR:-}" ]; then
+    hi=$'\033[36m'
+    rst=$'\033[0m'
+  fi
+
+  if [ "$selected" = "0" ]; then
+    printf '  %s> 1) Portugues (pt)%s%s\n' "$hi" "$opt1_tag" "$rst"
+    printf '    2) English (en)%s\n' "$opt2_tag"
+  else
+    printf '    1) Portugues (pt)%s\n' "$opt1_tag"
+    printf '  %s> 2) English (en)%s%s\n' "$hi" "$opt2_tag" "$rst"
+  fi
+}
+
+cmd_lang_menu() {
+  local cur_lang selected=0
+  cur_lang="$(resolve_lang)"
+  [ "$cur_lang" = "en" ] && selected=1
+
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    printf '%s (%s)\n' "$cur_lang" "$CCENV_LANG_FILE"
+    msg "Uso: ccenv lang pt|en" "Usage: ccenv lang pt|en"
+    return 0
+  fi
+
+  local old_stty=""
+  old_stty="$(stty -g 2>/dev/null || true)"
+  cleanup_tty() {
+    printf '\033[?25h'
+    if [ -n "$old_stty" ]; then
+      stty "$old_stty" 2>/dev/null || true
+    fi
+  }
+  trap 'cleanup_tty; exit 130' INT
+  trap 'cleanup_tty; exit 143' TERM
+  trap 'cleanup_tty' EXIT RETURN
+
+  printf '\033[?25l'
+  printf 'Idioma / Language (%s: %s)\n\n' "$([ "$cur_lang" = "pt" ] && echo atual || echo current)" "$cur_lang"
+  render_lang_menu "$cur_lang" "$selected"
+  printf '\n%s\n' "$([ "$cur_lang" = "pt" ] && echo '↑/↓ ou 1-2 para escolher · Enter confirma · q cancela' || echo '↑/↓ or 1-2 to choose · Enter confirms · q cancels')"
+
+  stty -icanon -echo min 1 time 0 2>/dev/null || true
+
+  local key seq choice=""
+  while IFS= read -rsn1 key; do
+    case "$key" in
+      "")
+        choice=$([ "$selected" = "0" ] && echo pt || echo en)
+        break
+        ;;
+      1)
+        choice="pt"; selected=0; break
+        ;;
+      2)
+        choice="en"; selected=1; break
+        ;;
+      q|Q)
+        printf '\n'
+        msg "Cancelado." "Cancelled."
+        cleanup_tty
+        trap - INT TERM EXIT RETURN
+        return 0
+        ;;
+      $'\e')
+        IFS= read -rsn2 -t 0.05 seq || true
+        case "$seq" in
+          '[A'|'[D') selected=0 ;;
+          '[B'|'[C') selected=1 ;;
+          "")
+            printf '\n'
+            msg "Cancelado." "Cancelled."
+            cleanup_tty
+            trap - INT TERM EXIT RETURN
+            return 0
+            ;;
+        esac
+        ;;
+      k|K) selected=0 ;;
+      j|J) selected=1 ;;
+    esac
+    printf '\033[4A\r'
+    render_lang_menu "$cur_lang" "$selected"
+    printf '\033[2B\r'
+  done
+
+  printf '\033[4A\r'
+  render_lang_menu "$cur_lang" "$selected"
+  printf '\033[2B\n'
+  cleanup_tty
+  trap - INT TERM EXIT RETURN
+  if [ -n "$choice" ]; then
+    set_lang "$choice"
+  fi
+}
+
+cmd_lang() {
+  if [ $# -eq 0 ]; then
+    cmd_lang_menu
+    return 0
+  fi
+
+  case "$1" in
+    -h|--help) help_cmd lang ;;
+    pt|en) set_lang "$1" ;;
+    show)
+      local lang src
+      IFS=$'\x1f' read -r lang src <<<"$(resolve_lang_with_source)"
+      printf '%s (%s)\n' "$lang" "$src"
+      ;;
+    *)
+      die "$(msg "idioma invalido: '$1' (use 'pt' ou 'en')" "invalid language: '$1' (use 'pt' or 'en')")"
+      ;;
+  esac
+}
+
+if [ $# -eq 0 ]; then
+  help_main
+  exit 0
+fi
+
+case "$1" in
+  -h|--help|help)
+    help_main
+    ;;
+  -V|--version|version)
+    printf 'ccenv %s\n' "$CCENV_VERSION"
+    ;;
+  ls|list|status)
+    shift
+    cmd_ls "$@"
+    ;;
+  login)
+    shift
+    cmd_login "$@"
+    ;;
+  logout)
+    shift
+    cmd_logout "$@"
+    ;;
+  env)
+    shift
+    cmd_env "$@"
+    ;;
+  path)
+    shift
+    cmd_path "$@"
+    ;;
+  auto)
+    shift
+    cmd_auto "$@"
+    ;;
+  use)
+    shift
+    cmd_use "$@"
+    ;;
+  local)
+    shift
+    cmd_local "$@"
+    ;;
+  global)
+    shift
+    cmd_global "$@"
+    ;;
+  lang)
+    shift
+    cmd_lang "$@"
+    ;;
+  -*)
+    die "$(msg "opcao desconhecida: $1 (rode 'ccenv --help')" "unknown option: $1 (run 'ccenv --help')")"
+    ;;
+  *)
+    cmd_use "$@"
+    ;;
+esac
