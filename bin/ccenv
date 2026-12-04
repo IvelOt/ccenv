@@ -888,7 +888,7 @@ cmd_lang_menu() {
         return 0
         ;;
       $'\e')
-        IFS= read -rsn2 -t 0.05 seq || true
+        IFS= read -rsn2 -t 1 seq || true
         case "$seq" in
           '[A'|'[D') selected=0 ;;
           '[B'|'[C') selected=1 ;;

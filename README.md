@@ -13,11 +13,31 @@ Lightweight multi-account launcher and active-account status bar for **Claude Co
 
 ## Prerequisites
 
-- **Bash** (4+ recommended; works on Linux and macOS)
+- **Bash 3.2+** (the macOS system `/bin/bash` is enough; no Bash 4+ features required)
 - **jq** (JSON parsing)
 - **Claude Code CLI** (`claude` on `PATH`)
+- **curl** or **wget** (only for the one-liner install; a `git clone` does not need them)
 
 ## Installation
+
+### Quick install (curl)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/IvelOt/ccenv/main/install.sh | bash
+```
+
+With the status line wired into `~/.claude/settings.json`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/IvelOt/ccenv/main/install.sh | bash -s -- --statusline
+```
+
+- Installs `ccenv` and `claude-statusline.sh` to `~/.local/bin` (override with `--bin-dir DIR`).
+- `--statusline` wires `statusLine` in `~/.claude/settings.json` and saves a backup to `~/.claude/settings.json.bak-pre-ccenv`.
+- If `~/.local/bin` is not on your `PATH`, the installer prints the right line to add to `~/.zshrc` (zsh/macOS) or `~/.bashrc` (bash/Linux).
+- Pin a branch, tag, or commit with `--ref REF` (or `CCENV_REF=REF`). `CCENV_BASE_URL` overrides the download base URL (useful for mirrors and offline testing).
+
+### From a clone
 
 ```bash
 git clone https://github.com/IvelOt/ccenv.git
@@ -25,9 +45,15 @@ cd ccenv
 ./install.sh --statusline
 ```
 
-- `./install.sh` installs `ccenv` and `claude-statusline.sh` to `~/.local/bin` (override with `--bin-dir DIR`).
-- `--statusline` wires `statusLine` in `~/.claude/settings.json` and saves a backup to `~/.claude/settings.json.bak-pre-ccenv`.
-- Ensure `~/.local/bin` is in your `PATH`.
+The installer auto-detects whether it is running from a clone or piped from `curl`: when `bin/ccenv` and `bin/claude-statusline.sh` sit next to the script it installs them locally; otherwise it downloads them from GitHub with `curl` (falling back to `wget`).
+
+## Supported Platforms
+
+- **Linux** — supported.
+- **macOS** — supported (Intel and Apple Silicon; works with the system Bash 3.2).
+- **Windows** — **not supported yet.** Git Bash, MSYS2, and Cygwin are detected and rejected with a clear error instead of installing a broken setup.
+
+`install.sh`, `uninstall.sh`, `ccenv`, and `claude-statusline.sh` are plain Bash and use portable tools that are available on both Linux and macOS.
 
 ## Quick Start
 
@@ -109,8 +135,16 @@ bash tests/test_ccenv.sh
 
 ## Uninstalling
 
+From a clone:
+
 ```bash
 ./uninstall.sh
+```
+
+Or without cloning:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/IvelOt/ccenv/main/uninstall.sh | bash
 ```
 
 Account directories (`~/.claude` and `~/.claude-accounts`) are never deleted by `uninstall.sh`.

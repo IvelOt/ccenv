@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `install.sh` can now be piped from GitHub: `curl -fsSL .../install.sh | bash`, with `--ref`, `CCENV_REF`, and `CCENV_BASE_URL` support, `curl`/`wget` fallback, payload validation, and `mktemp` staging cleaned by a single `EXIT` trap.
+- Added OS detection to `install.sh`: Linux and macOS are supported; Windows (Git Bash/MSYS2/Cygwin) and unknown platforms exit with a clear error.
+- macOS portability audit across all shell scripts (Bash 3.2, BSD `mktemp`/`install`).
+- README documents the curl installer, supported platforms, and Windows status.
+- Test suite covers local/remote install modes, OS detection, trap safety, and invalid payload rejection.
+
 ## 0.1.0 - 2026-12-03
 
 - Initial release of `ccenv` and `claude-statusline.sh`.

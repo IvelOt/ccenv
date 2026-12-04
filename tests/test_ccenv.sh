@@ -62,6 +62,18 @@ assert_fails() {
   fi
 }
 
+assert_fails_with() {
+  local desc="$1" needle="$2" out
+  shift 2
+  if out="$("$@" 2>&1)"; then
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [%s]: command succeeded unexpectedly\n' "$desc" >&2
+    return 0
+  fi
+  PASS=$((PASS + 1))
+  assert_contains "$desc message" "$needle" "$out"
+}
+
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
 
@@ -162,14 +174,120 @@ assert_contains "lang show en" "en (" "$(CCENV_LANG="" "$CCENV" lang show)"
 CCENV_LANG="" "$CCENV" lang pt >/dev/null
 assert_contains "lang show pt" "pt (" "$(CCENV_LANG="" "$CCENV" lang show)"
 
-# 11. install.sh & uninstall.sh roundtrip
+# 11. install.sh & uninstall.sh roundtrip (local clone mode)
 INST_BIN="$TMPD/instbin"
-"$ROOT_DIR/install.sh" --bin-dir "$INST_BIN" --statusline >/dev/null
+PATH_TIP_OUT="$("$ROOT_DIR/install.sh" --bin-dir "$INST_BIN" --statusline)"
 assert_true "installed ccenv executable" test -x "$INST_BIN/ccenv"
 assert_true "installed statusline executable" test -x "$INST_BIN/claude-statusline.sh"
 assert_contains "settings.json wired" "$INST_BIN/claude-statusline.sh" "$(cat "$FAKE_HOME/.claude/settings.json")"
+assert_contains "local PATH tip printed" "not in your PATH" "$PATH_TIP_OUT"
+assert_eq "statusline temp files cleaned" "" "$(find "$FAKE_HOME/.claude" -name 'settings.json.tmp.*' -print)"
+
+BASH_INST="$TMPD/bash-inst"
+bash "$ROOT_DIR/install.sh" --bin-dir "$BASH_INST" >/dev/null
+assert_true "local install via bash" test -x "$BASH_INST/ccenv"
+
 "$ROOT_DIR/uninstall.sh" --bin-dir "$INST_BIN" >/dev/null
 assert_false "uninstalled ccenv removed" test -e "$INST_BIN/ccenv"
+
+# 11b. --statusline failure path still cleans its temp file (single EXIT trap)
+FAILJQ="$TMPD/failjq"
+FAIL_HOME="$TMPD/fail-home"
+FAIL_BIN="$TMPD/fail-bin"
+mkdir -p "$FAILJQ" "$FAIL_HOME/.claude"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$FAILJQ/jq"
+chmod +x "$FAILJQ/jq"
+printf '{"keep":true}\n' > "$FAIL_HOME/.claude/settings.json"
+assert_fails "install --statusline fails when jq fails" \
+  env PATH="$FAILJQ:$PATH" HOME="$FAIL_HOME" "$ROOT_DIR/install.sh" --bin-dir "$FAIL_BIN" --statusline
+assert_eq "failed jq leaves settings unchanged" '{"keep":true}' "$(cat "$FAIL_HOME/.claude/settings.json")"
+assert_eq "failed jq leaves no temp files" "" "$(find "$FAIL_HOME/.claude" -name 'settings.json.tmp.*' -print)"
+
+# 12. OS guard: Linux and macOS accepted, Windows and unknown rejected
+MOCKBIN="$TMPD/mockbin"
+mkdir -p "$MOCKBIN"
+cat <<'EOF' > "$MOCKBIN/uname"
+#!/usr/bin/env bash
+printf '%s\n' "${MOCK_UNAME:-Linux}"
+EOF
+chmod +x "$MOCKBIN/uname"
+
+for os_name in Linux Darwin; do
+  os_bin="$TMPD/os-$os_name"
+  os_out="$(PATH="$MOCKBIN:$PATH" MOCK_UNAME="$os_name" "$ROOT_DIR/install.sh" --bin-dir "$os_bin")"
+  assert_true "install accepted on $os_name" test -x "$os_bin/ccenv"
+  assert_contains "install summary on $os_name" "Installed:" "$os_out"
+done
+
+for win_os in MINGW64_NT-10.0 MSYS_NT-10.0 CYGWIN_NT-10.0 Windows_NT; do
+  assert_fails_with "reject Windows ($win_os)" "Windows is not supported yet" \
+    env PATH="$MOCKBIN:$PATH" MOCK_UNAME="$win_os" "$ROOT_DIR/install.sh" --bin-dir "$TMPD/win-bin"
+done
+
+assert_fails_with "reject Windows via OS env" "Windows is not supported yet" \
+  env PATH="$MOCKBIN:$PATH" MOCK_UNAME=unknown OS=Windows_NT "$ROOT_DIR/install.sh" --bin-dir "$TMPD/win-bin"
+
+assert_fails_with "reject Windows via CCENV_OS override" "Windows is not supported yet" \
+  env CCENV_OS=MINGW64_NT "$ROOT_DIR/install.sh" --bin-dir "$TMPD/win-bin"
+
+assert_fails_with "reject unknown OS" "unsupported platform: FreeBSD" \
+  env PATH="$MOCKBIN:$PATH" MOCK_UNAME=FreeBSD "$ROOT_DIR/install.sh" --bin-dir "$TMPD/unknown-bin"
+
+# 13. Remote curl | bash mode, offline via CCENV_BASE_URL=file://...
+REMOTE_ROOT="$TMPD/remote"
+REMOTE_HOME="$TMPD/remote-home"
+REMOTE_TMP="$TMPD/remote-tmp"
+mkdir -p "$REMOTE_ROOT/main/bin" "$REMOTE_ROOT/v9/bin" "$REMOTE_HOME" "$REMOTE_TMP"
+cp "$ROOT_DIR/bin/ccenv" "$REMOTE_ROOT/main/bin/ccenv"
+cp "$ROOT_DIR/bin/claude-statusline.sh" "$REMOTE_ROOT/main/bin/claude-statusline.sh"
+cp "$ROOT_DIR/bin/ccenv" "$REMOTE_ROOT/v9/bin/ccenv"
+cp "$ROOT_DIR/bin/claude-statusline.sh" "$REMOTE_ROOT/v9/bin/claude-statusline.sh"
+
+pipe_install() {
+  local base="$1" home="$2" tmp="$3"
+  shift 3
+  cat "$ROOT_DIR/install.sh" | env HOME="$home" CCENV_BASE_URL="$base" TMPDIR="$tmp" bash -s -- "$@"
+}
+
+REMOTE_BIN="$TMPD/remote-bin"
+remote_out="$(pipe_install "file://$REMOTE_ROOT" "$REMOTE_HOME" "$REMOTE_TMP" --bin-dir "$REMOTE_BIN")"
+assert_true "remote install ccenv" test -x "$REMOTE_BIN/ccenv"
+assert_true "remote install statusline" test -x "$REMOTE_BIN/claude-statusline.sh"
+assert_contains "remote install logs downloads" "Downloading" "$remote_out"
+assert_contains "remote install PATH tip" "not in your PATH" "$remote_out"
+assert_eq "remote install cleans temp dir" "" "$(ls -A "$REMOTE_TMP")"
+
+REF_BIN="$TMPD/ref-bin"
+ref_out="$(pipe_install "file://$REMOTE_ROOT" "$REMOTE_HOME" "$REMOTE_TMP" --bin-dir "$REF_BIN" --ref v9)"
+assert_true "remote install --ref v9" test -x "$REF_BIN/ccenv"
+assert_contains "--ref download log" "/v9/bin/ccenv" "$ref_out"
+
+ENVREF_BIN="$TMPD/envref-bin"
+envref_out="$(CCENV_REF=v9 pipe_install "file://$REMOTE_ROOT" "$REMOTE_HOME" "$REMOTE_TMP" --bin-dir "$ENVREF_BIN")"
+assert_true "remote install CCENV_REF=v9" test -x "$ENVREF_BIN/ccenv"
+assert_contains "CCENV_REF download log" "/v9/bin/ccenv" "$envref_out"
+
+# 14. Invalid or missing downloads are rejected and never installed
+BAD_ROOT="$TMPD/bad-remote"
+mkdir -p "$BAD_ROOT/main/bin"
+printf '<!doctype html><html>not a script</html>\n' > "$BAD_ROOT/main/bin/ccenv"
+cp "$ROOT_DIR/bin/claude-statusline.sh" "$BAD_ROOT/main/bin/claude-statusline.sh"
+BAD_BIN="$TMPD/bad-bin"
+assert_fails_with "reject HTML payload" "invalid shebang" \
+  pipe_install "file://$BAD_ROOT" "$REMOTE_HOME" "$REMOTE_TMP" --bin-dir "$BAD_BIN"
+assert_false "invalid payload not installed" test -e "$BAD_BIN/ccenv"
+
+EMPTY_ROOT="$TMPD/empty-remote"
+mkdir -p "$EMPTY_ROOT/main/bin"
+: > "$EMPTY_ROOT/main/bin/ccenv"
+cp "$ROOT_DIR/bin/claude-statusline.sh" "$EMPTY_ROOT/main/bin/claude-statusline.sh"
+assert_fails_with "reject empty payload" "is empty" \
+  pipe_install "file://$EMPTY_ROOT" "$REMOTE_HOME" "$REMOTE_TMP" --bin-dir "$TMPD/empty-bin"
+
+assert_fails_with "reject missing download" "failed to download" \
+  pipe_install "file://$REMOTE_ROOT" "$REMOTE_HOME" "$REMOTE_TMP" --bin-dir "$TMPD/missing-bin" --ref no-such-ref
+assert_eq "failed downloads leave no partial install" "" "$(find "$TMPD/missing-bin" -type f -print 2>/dev/null || true)"
+assert_eq "failed downloads clean temp dir" "" "$(ls -A "$REMOTE_TMP")"
 
 printf 'Tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
